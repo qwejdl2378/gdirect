@@ -373,10 +373,10 @@ fn client_for(ip: Option<IpAddr>, forged: Option<&str>, host: &str) -> Result<Cl
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(30));
     if let Some(ip) = ip {
-        // Only pinned transfers bypass proxies, TUN ones included (bound to
-        // the physical interface); login verifies the account without a pin.
-        builder = crate::netif::client(builder, ip)
-            .no_proxy()
+        // Only pinned transfers bypass proxies, TUN and LAN transparent ones
+        // included (bound to the physical interface and direct source port
+        // range); login verifies the account without a pin.
+        builder = crate::netif::client(builder, ip, Duration::from_secs(8))
             .resolve(forged.unwrap_or(host), SocketAddr::new(ip, 443));
     }
     Ok(builder.build()?)

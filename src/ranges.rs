@@ -230,8 +230,7 @@ pub fn refresh(db: &Store, via: Option<IpAddr>) {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15));
         if let Some(ip) = ip {
-            builder = crate::netif::client(builder, ip)
-                .no_proxy()
+            builder = crate::netif::client(builder, ip, Duration::from_secs(5))
                 .resolve(FEEDS, SocketAddr::new(ip, 443));
         }
         let client = builder.build()?;

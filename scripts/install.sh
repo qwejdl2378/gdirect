@@ -48,7 +48,7 @@ if [ "$with_mount" -eq 1 ] && [ "$os" = Linux ]; then
   fi
 fi
 if [ -z "$version" ]; then
-  version=$(curl -fsSL --retry 3 https://api.github.com/repos/mizorewww/gdirect/releases/latest |
+  version=$(curl -fsSL --retry 3 https://api.github.com/repos/qwejdl2378/gdirect/releases/latest |
     sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"v([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p')
 fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Cannot determine release version.' >&2; exit 1; }
@@ -58,7 +58,7 @@ trap 'rm -rf "$tmp"' EXIT
 if [ -n "$from_dir" ]; then
   cp "$from_dir/$archive" "$from_dir/SHA256SUMS" "$tmp/"
 else
-  base="https://github.com/mizorewww/gdirect/releases/download/v$version"
+  base="https://github.com/qwejdl2378/gdirect/releases/download/v$version"
   fetch "$base/$archive" "$tmp/$archive"
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS"
 fi

@@ -27,7 +27,7 @@ TUN 代理接管了默认路由，所以连向扫描到的 Google IP 的连接�
 | Linux | 主路由表的默认路由（`/proc/net/route`），跳过 tun、wg、tailscale、Meta 等接口；策略路由型 TUN 的路由在其他表里 | `SO_BINDTODEVICE` / `SO_BINDTOIFINDEX`，需要 `CAP_NET_RAW`：`sudo setcap cap_net_raw+ep "$(command -v gdirect)"`。没有该权限时 gdirect 仍走系统路由，`scan` 会提示 |
 | Windows | 跃点数最小的 IPv4 默认路由，跳过虚拟和隧道网卡（Wintun、sing-box、Clash、WireGuard、TAP 等） | `IP_UNICAST_IF` / `IPV6_UNICAST_IF`；Drive API 请求绑定网卡地址 |
 
-绑定覆盖扫描、Drive API 请求、上传、下载（aria2）、经扫描 IP 的令牌刷新，以及 `mount` 为 rclone 启动的本地代理。登录、账号验证和回退到系统网络的请求从不绑定，仍走你的代理。没有 TUN 时默认路由本来就是这块网卡，绑定不改变任何事。
+绑定覆盖扫描、Drive API 请求、上传、下载（aria2）、经扫描 IP 的令牌刷新，以及 `mount` 为 rclone 启动的本地代理。直连连接同时会将本地 TCP 源端口绑定在 `24000–27999`（避开各系统默认临时端口池），如果局域网路由器上运行了透明代理（如 OpenWrt OpenClash），只需在路由器防火墙添加一条放行规则（`tcp sport 24000-27999 tcp dport 443 return`），即可让局域网内所有设备的 gdirect 流量直接走 WAN 口出站而无需逐台配置设备。登录、账号验证和回退到系统网络的请求从不绑定，仍走你的代理。没有 TUN 时默认路由本来就是这块网卡，绑定不改变任何事。
 
 如果想让代理规则来决定（例如有意让 Drive 走 VPN），可以关闭它：桌面客户端在“设置 › 网络”中，命令行用 `gdirect scan --bypass-tun off`（会保存；`--bypass-tun on` 重新打开）。`GDIRECT_BYPASS_TUN=0` 或 `=1` 只对单条命令覆盖保存的选择。
 

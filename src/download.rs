@@ -78,6 +78,7 @@ unsafe extern "C" {
         data: *mut std::ffi::c_void,
         signals: bool,
         ifindex: u32,
+        bypass: bool,
     ) -> i32;
 }
 
@@ -131,12 +132,15 @@ fn download(
     let data = progress.map_or(std::ptr::null_mut(), |p| {
         p as *mut Progress as *mut std::ffi::c_void
     });
-    // A pinned download leaves through the physical interface when bypassing
-    // TUN proxies; the system-network fallback (no IP) follows the proxy.
-    let ifindex = args
-        .ip
-        .and_then(|_| crate::netif::bound())
-        .map_or(0, |interface| interface.index);
+    // A pinned download leaves through the physical interface and direct source
+    // port range when bypassing proxies; the system-network fallback (no IP)
+    // follows the proxy.
+    let bypass = args.ip.is_some_and(|ip| !ip.is_loopback()) && crate::netif::enabled();
+    let ifindex = if bypass {
+        crate::netif::bound().map_or(0, |interface| interface.index)
+    } else {
+        0
+    };
     let _lock = SESSION
         .lock()
         .map_err(|_| anyhow::anyhow!("download session lock poisoned"))?;
@@ -158,6 +162,7 @@ fn download(
             data,
             signals,
             ifindex,
+            bypass,
         )
     })
 }

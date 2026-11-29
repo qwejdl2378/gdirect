@@ -1,6 +1,5 @@
-diff --color=auto -ru a/src/HttpRequest.cc b/src/HttpRequest.cc
---- a/src/HttpRequest.cc
-+++ b/src/HttpRequest.cc
+--- a/src/HttpRequest.cc	2023-11-15 18:49:41
++++ b/src/HttpRequest.cc	2026-11-29 11:13:06
 @@ -32,6 +32,8 @@
   * files in the program, then also delete it here.
   */
@@ -34,10 +33,9 @@ diff --color=auto -ru a/src/HttpRequest.cc b/src/HttpRequest.cc
      requestLine += hd;
      requestLine += "\r\n";
    }
-diff --color=auto -ru a/src/Platform.cc b/src/Platform.cc
---- a/src/Platform.cc
-+++ b/src/Platform.cc
-@@ -119,11 +119,15 @@
+--- a/src/Platform.cc	2023-11-15 18:49:41
++++ b/src/Platform.cc	2026-11-29 11:13:06
+@@ -119,12 +119,16 @@
  
  #ifdef HAVE_OPENSSL
  #  if OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -49,14 +47,14 @@ diff --color=auto -ru a/src/Platform.cc b/src/Platform.cc
    if (!legacy_provider_) {
      throw DL_ABORT_EX("OSSL_PROVIDER_load 'legacy' failed.");
    }
-+
-+#    endif // ENABLE_BITTORRENT
  
++#    endif // ENABLE_BITTORRENT
++
    default_provider_ = OSSL_PROVIDER_load(nullptr, "default");
    if (!default_provider_) {
-diff --color=auto -ru a/src/Request.cc b/src/Request.cc
---- a/src/Request.cc
-+++ b/src/Request.cc
+     throw DL_ABORT_EX("OSSL_PROVIDER_load 'default' failed.");
+--- a/src/Request.cc	2023-11-15 18:49:41
++++ b/src/Request.cc	2026-11-29 11:13:06
 @@ -32,6 +32,8 @@
   * files in the program, then also delete it here.
   */
@@ -102,9 +100,8 @@ diff --color=auto -ru a/src/Request.cc b/src/Request.cc
  }
  
  void Request::resetRedirectCount() { redirectCount_ = 0; }
-diff --color=auto -ru a/src/Request.h b/src/Request.h
---- a/src/Request.h
-+++ b/src/Request.h
+--- a/src/Request.h	2023-11-15 18:49:41
++++ b/src/Request.h	2026-11-29 11:13:06
 @@ -51,6 +51,10 @@
    uri::UriStruct us_;
    std::string uri_;
@@ -124,9 +121,8 @@ diff --color=auto -ru a/src/Request.h b/src/Request.h
    // Same as getHost(), but for IPv6 literal addresses, enclose them
    // with square brackets and return.
    std::string getURIHost() const;
-diff --color=auto -ru a/src/SocketCore.cc b/src/SocketCore.cc
---- a/src/SocketCore.cc
-+++ b/src/SocketCore.cc
+--- a/src/SocketCore.cc	2023-11-15 18:49:41
++++ b/src/SocketCore.cc	2026-11-29 11:13:06
 @@ -32,6 +32,8 @@
   * files in the program, then also delete it here.
   */
@@ -136,21 +132,35 @@ diff --color=auto -ru a/src/SocketCore.cc b/src/SocketCore.cc
  #include "SocketCore.h"
  
  #ifdef HAVE_IPHLPAPI_H
-@@ -66,6 +68,10 @@
+@@ -48,6 +50,8 @@
+ #include <cassert>
+ #include <sstream>
+ #include <array>
++#include <atomic>
++#include <chrono>
+ 
+ #include "message.h"
+ #include "DlRetryEx.h"
+@@ -66,6 +70,11 @@
  #  include "SSHSession.h"
  #endif // HAVE_LIBSSH2
  
 +const char* gdirect_ip = nullptr;
 +const char* gdirect_sni = nullptr;
 +unsigned gdirect_ifindex = 0;
++bool gdirect_bypass = false;
 +
  namespace aria2 {
  
  #ifndef __MINGW32__
-@@ -117,6 +123,62 @@
- } // namespace
- 
- namespace {
+@@ -113,6 +122,115 @@
+   }
+   return msg;
+ #endif // __MINGW32__
++}
++} // namespace
++
++namespace {
 +// gdirect: binds a connection to the physical interface so a TUN proxy
 +// cannot capture it (IP_BOUND_IF, SO_BINDTOIFINDEX, IP_UNICAST_IF). Best
 +// effort: on failure (Linux without CAP_NET_RAW) it stays unbound.
@@ -204,21 +214,73 @@ diff --color=auto -ru a/src/SocketCore.cc b/src/SocketCore.cc
 +                    gdirect_ifindex, errorMsg(errNum).c_str()));
 +  }
 +}
-+} // namespace
 +
-+namespace {
- enum TlsState {
-   // TLS object is not initialized.
-   A2_TLS_NONE = 0,
-@@ -458,6 +520,7 @@
++void gdirectBindDirectPort(sock_t fd, int family)
++{
++  if (!gdirect_bypass || !gdirect_ip || !*gdirect_ip) {
++    return;
++  }
++  // SocketCore sets SO_REUSEADDR=1 above; clear it before probing so ports
++  // already bound or in TIME_WAIT report EADDRINUSE/WSAEADDRINUSE cleanly.
++  int reuse = 0;
++  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (a2_sockopt_t)&reuse, sizeof(reuse));
++  if (family == AF_INET6) {
++#ifdef IPV6_V6ONLY
++    int v6only = 1;
++    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (a2_sockopt_t)&v6only,
++               sizeof(v6only));
++#endif
++  }
++  static std::atomic<uint32_t> nextPort{0};
++  uint32_t seed = nextPort.load(std::memory_order_relaxed);
++  if (seed == 0) {
++    uint32_t init = static_cast<uint32_t>(
++        std::chrono::steady_clock::now().time_since_epoch().count());
++    if (init == 0) {
++      init = 1;
++    }
++    nextPort.compare_exchange_strong(seed, init, std::memory_order_relaxed);
++  }
++  constexpr uint16_t kPortStart = 24000;
++  constexpr uint32_t kPortSpan = 4000;
++  for (uint32_t i = 0; i < kPortSpan; ++i) {
++    uint16_t port = static_cast<uint16_t>(
++        kPortStart +
++        (nextPort.fetch_add(1, std::memory_order_relaxed) % kPortSpan));
++    int rv = -1;
++    if (family == AF_INET) {
++      sockaddr_in addr{};
++      addr.sin_family = AF_INET;
++      addr.sin_addr.s_addr = htonl(INADDR_ANY);
++      addr.sin_port = htons(port);
++      rv = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
++    } else if (family == AF_INET6) {
++      sockaddr_in6 addr6{};
++      addr6.sin6_family = AF_INET6;
++      addr6.sin6_port = htons(port);
++      rv = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr6), sizeof(addr6));
++    } else {
++      return;
++    }
++    if (rv == 0) {
++      return;
++    }
++  }
+ }
+ } // namespace
+ 
+@@ -458,6 +576,10 @@
      }
  
      applySocketBufferSize(fd);
 +    gdirectBindInterface(fd, rp->ai_family);
++    if (bindAddrs_.empty()) {
++      gdirectBindDirectPort(fd, rp->ai_family);
++    }
  
      if (!bindAddrs_.empty()) {
        bool bindSuccess = false;
-@@ -936,7 +999,9 @@
+@@ -936,7 +1058,9 @@
      // "localhost" will produce TLS alert with GNUTLS.
      if (tlsctx->getSide() == TLS_CLIENT && !util::isNumericHost(hostname) &&
          hostname.find(".") != std::string::npos) {
@@ -229,7 +291,7 @@ diff --color=auto -ru a/src/SocketCore.cc b/src/SocketCore.cc
        if (rv != TLS_ERR_OK) {
          throw DL_ABORT_EX(fmt(EX_SSL_INIT_FAILURE,
                                tlsSession_->getLastErrorString().c_str()));
-@@ -1450,6 +1515,12 @@
+@@ -1450,6 +1574,12 @@
    hints.ai_flags = getDefaultAIFlags();
    hints.ai_flags |= flags;
    hints.ai_protocol = protocol;

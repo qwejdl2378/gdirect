@@ -12,6 +12,9 @@ extern const char* gdirect_sni;
 // cannot capture them; 0 leaves them unbound. Applies only while gdirect_ip
 // pins the endpoint.
 extern unsigned gdirect_ifindex;
+// Whether pinned connections bind a local source port in 24000..=27999 so a
+// LAN gateway's transparent proxy can pass gdirect straight through.
+extern bool gdirect_bypass;
 inline bool gdirect_host(const std::string& h) {
   const std::string suffix = ".googleusercontent.com";
   return h == "drive.google.com" || h == "drive.usercontent.google.com" ||

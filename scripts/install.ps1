@@ -11,7 +11,7 @@ if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -
     throw 'The Windows release requires an x86_64 PC.'
 }
 if (-not $Version) {
-    $Version = (Invoke-RestMethod 'https://api.github.com/repos/mizorewww/gdirect/releases/latest').tag_name -replace '^v', ''
+    $Version = (Invoke-RestMethod 'https://api.github.com/repos/qwejdl2378/gdirect/releases/latest').tag_name -replace '^v', ''
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version.' }
 $Name = "gdirect-$Version-x86_64-pc-windows-gnu.zip"
@@ -22,7 +22,7 @@ try {
         Copy-Item (Join-Path $ArtifactDir $Name) $TempDir
         Copy-Item (Join-Path $ArtifactDir 'SHA256SUMS') $TempDir
     } else {
-        $Base = "https://github.com/mizorewww/gdirect/releases/download/v$Version"
+        $Base = "https://github.com/qwejdl2378/gdirect/releases/download/v$Version"
         Invoke-WebRequest "$Base/$Name" -OutFile (Join-Path $TempDir $Name) -UseBasicParsing
         Invoke-WebRequest "$Base/SHA256SUMS" -OutFile (Join-Path $TempDir 'SHA256SUMS') -UseBasicParsing
     }

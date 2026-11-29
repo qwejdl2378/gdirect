@@ -22,14 +22,25 @@
 //! the system-network fallbacks are never bound; they follow the proxy.
 use crate::store::Store;
 use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    io::{self, BufRead, BufReader, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Mutex,
-        atomic::{AtomicU8, Ordering},
+        Mutex, OnceLock,
+        atomic::{AtomicU8, AtomicU32, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
+
+/// Local TCP source port range used for direct Google connections while
+/// bypassing proxies. Above privileged ports (<1024) and below every platform's
+/// ephemeral range (Linux 32768+, macOS/Windows 49152+), so a LAN router's
+/// transparent proxy (OpenWrt nftables/iptables) can bypass gdirect across all
+/// devices with a single `tcp sport 24000-27999 tcp dport 443 return` rule.
+pub const DIRECT_PORT_START: u16 = 24_000;
+pub const DIRECT_PORT_END: u16 = 27_999;
+const DIRECT_PORT_SPAN: u32 = (DIRECT_PORT_END - DIRECT_PORT_START + 1) as u32;
+const MAX_DIAL_HEAD: usize = 4096;
 
 /// Settings key: "1" (default) binds to the physical interface, "0" lets the
 /// proxy's rules decide.
@@ -332,7 +343,46 @@ fn probe(interface: &Interface) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     bind(&socket, interface, false).map_err(|e| e.to_string())
 }
-fn socket_for(addr: &SocketAddr, interface: Option<&Interface>) -> io::Result<socket2::Socket> {
+fn next_port_offset() -> u32 {
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    let counter = NEXT.get_or_init(|| {
+        let mut seed = [0u8; 4];
+        let _ = getrandom::fill(&mut seed);
+        AtomicU32::new(u32::from_le_bytes(seed) % DIRECT_PORT_SPAN)
+    });
+    counter.fetch_add(1, Ordering::Relaxed)
+}
+/// Best-effort bind to a free local port in [`DIRECT_PORT_START`]..=[`DIRECT_PORT_END`].
+fn bind_direct_port(socket: &socket2::Socket, v6: bool) {
+    if v6 {
+        let _ = socket.set_only_v6(true);
+    }
+    for _ in 0..DIRECT_PORT_SPAN {
+        let port = DIRECT_PORT_START + (next_port_offset() % DIRECT_PORT_SPAN) as u16;
+        let local = if v6 {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
+        };
+        match socket.bind(&local.into()) {
+            Ok(()) => return,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+    }
+}
+fn socket_for(
+    addr: &SocketAddr,
+    interface: Option<&Interface>,
+    direct_port: bool,
+) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(*addr),
         socket2::Type::STREAM,
@@ -341,10 +391,13 @@ fn socket_for(addr: &SocketAddr, interface: Option<&Interface>) -> io::Result<so
     if let Some(interface) = interface {
         bind(&socket, interface, addr.is_ipv6())?;
     }
+    if direct_port {
+        bind_direct_port(&socket, addr.is_ipv6());
+    }
     Ok(socket)
 }
 /// `TcpStream::connect_timeout` to a Google endpoint, bound to the physical
-/// interface when bypassing.
+/// interface and direct source port range when bypassing.
 pub fn connect(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     connect_via(addr, timeout, bound().as_ref())
 }
@@ -355,8 +408,9 @@ pub fn connect_via(
     interface: Option<&Interface>,
 ) -> io::Result<TcpStream> {
     // Loopback (tests, local tools) never leaves the machine.
-    let interface = interface.filter(|_| !addr.ip().is_loopback());
-    let socket = socket_for(addr, interface)?;
+    let bypass = !addr.ip().is_loopback() && enabled();
+    let interface = interface.filter(|_| bypass);
+    let socket = socket_for(addr, interface, bypass)?;
     socket.connect_timeout(&(*addr).into(), timeout)?;
     Ok(socket.into())
 }
@@ -372,15 +426,134 @@ pub fn ipv6_source(interface: Option<&Interface>) -> Option<IpAddr> {
     socket.connect(&target.into()).ok()?;
     socket.local_addr().ok()?.as_socket().map(|a| a.ip())
 }
-/// Pins a reqwest client's connections to `ip` onto the physical interface
-/// when bypassing.
+
+struct Dialer {
+    addr: SocketAddr,
+    secret: String,
+}
+fn dialer() -> Option<&'static Dialer> {
+    static DIALER: OnceLock<Option<Dialer>> = OnceLock::new();
+    DIALER
+        .get_or_init(|| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+            let addr = listener.local_addr().ok()?;
+            let mut bytes = [0u8; 16];
+            let _ = getrandom::fill(&mut bytes);
+            let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let expected = secret.clone();
+            thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    let expected = expected.clone();
+                    thread::spawn(move || {
+                        let _ = dial_target(client, &expected, |target, timeout| {
+                            if target.ip().is_loopback() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "loopback target rejected",
+                                ));
+                            }
+                            connect(&target, timeout)
+                        });
+                    });
+                }
+            });
+            Some(Dialer { addr, secret })
+        })
+        .as_ref()
+}
+fn dial_target(
+    mut client: TcpStream,
+    secret: &str,
+    open: impl FnOnce(SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<()> {
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(client.try_clone()?);
+    let mut size = 0;
+    let mut first = String::new();
+    let mut auth = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        size += n;
+        if n == 0 || size > MAX_DIAL_HEAD {
+            return Ok(());
+        }
+        if first.is_empty() {
+            first = line;
+            continue;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("proxy-authorization")
+        {
+            auth = Some(value.trim().to_owned());
+        }
+    }
+    let mut words = first.split_whitespace();
+    let valid_method = matches!(
+        (words.next(), words.next()),
+        (Some("CONNECT"), Some(target)) if target.rsplit_once(':').is_some_and(|(_, p)| p == "443")
+    );
+    let parsed = auth.as_deref().and_then(|value| {
+        let mut parts = value.split_whitespace();
+        if parts.next()? != "Bearer" || parts.next()? != secret {
+            return None;
+        }
+        let target: SocketAddr = parts.next()?.parse().ok()?;
+        let ms: u64 = parts.next()?.parse().ok()?;
+        Some((target, Duration::from_millis(ms.clamp(1, 60_000))))
+    });
+    let (true, Some((target, timeout))) = (valid_method, parsed) else {
+        return client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    };
+    // Closing without an HTTP reply on upstream failure surfaces as a connect
+    // error in reqwest, preserving SNI/endpoint failover in Api::deliver_to.
+    let Ok(mut server) = open(target, timeout) else {
+        return Ok(());
+    };
+    client.set_read_timeout(None)?;
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    server.write_all(reader.buffer())?;
+    let mut to_server = (reader.into_inner(), server.try_clone()?);
+    let sender = thread::spawn(move || {
+        let _ = io::copy(&mut to_server.0, &mut to_server.1);
+        let _ = to_server.1.shutdown(Shutdown::Write);
+    });
+    let _ = io::copy(&mut server, &mut client);
+    let _ = client.shutdown(Shutdown::Write);
+    let _ = sender.join();
+    Ok(())
+}
+/// Pins a reqwest client's connections to `ip` onto the physical interface and
+/// direct source port range when bypassing, while ignoring system proxies.
 pub fn client(
     builder: reqwest::blocking::ClientBuilder,
     ip: IpAddr,
+    connect_timeout: Duration,
 ) -> reqwest::blocking::ClientBuilder {
+    let builder = builder.no_proxy();
+    if ip.is_loopback() || !enabled() {
+        return builder;
+    }
+    if let Some(d) = dialer() {
+        let target = SocketAddr::new(ip, 443);
+        let header = format!(
+            "Bearer {} {target} {}",
+            d.secret,
+            connect_timeout.as_millis().clamp(1, 60_000)
+        );
+        if let (Ok(proxy), Ok(auth)) = (
+            reqwest::Proxy::https(format!("http://{}", d.addr)),
+            reqwest::header::HeaderValue::from_str(&header),
+        ) {
+            return builder.proxy(proxy.custom_http_auth(auth));
+        }
+    }
     match bound() {
-        Some(interface) if !ip.is_loopback() => sys::bind_client(builder, &interface, ip),
-        _ => builder,
+        Some(interface) => sys::bind_client(builder, &interface, ip),
+        None => builder,
     }
 }
 
@@ -1064,5 +1237,117 @@ mod tests {
             assert!(route.index > 0);
             assert!(!route.interface.is_empty());
         }
+    }
+    #[test]
+    fn direct_sockets_use_the_reserved_source_port_range() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = upstream.local_addr().unwrap();
+        let socket = socket_for(&target, None, true).unwrap();
+        socket
+            .connect_timeout(&target.into(), Duration::from_secs(2))
+            .unwrap();
+        let (_, peer) = upstream.accept().unwrap();
+        assert!(
+            (DIRECT_PORT_START..=DIRECT_PORT_END).contains(&peer.port()),
+            "unexpected source port {}",
+            peer.port()
+        );
+    }
+    #[test]
+    fn dial_tunnel_enforces_secret_binds_direct_port_and_preserves_connect_errors() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let seen_port = std::sync::Arc::new(AtomicU32::new(0));
+        let seen_clone = seen_port.clone();
+        thread::spawn(move || {
+            if let Ok((s, peer)) = upstream.accept() {
+                seen_clone.store(u32::from(peer.port()), Ordering::Relaxed);
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        });
+
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for client in proxy_listener.incoming().flatten() {
+                let _ = dial_target(client, "test-secret", |addr, timeout| {
+                    let socket = socket_for(&addr, None, true)?;
+                    socket.connect_timeout(&addr.into(), timeout)?;
+                    Ok(socket.into())
+                });
+            }
+        });
+
+        // Wrong secret is rejected before dialling.
+        let bad_auth =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer wrong {upstream_addr} 2000"))
+                .unwrap();
+        let bad_client = crate::api::client_builder()
+            .no_proxy()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{proxy_addr}"))
+                    .unwrap()
+                    .custom_http_auth(bad_auth),
+            )
+            .build()
+            .unwrap();
+        let err = bad_client
+            .get("https://www.googleapis.com/")
+            .send()
+            .unwrap_err();
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(seen_port.load(Ordering::Relaxed), 0);
+
+        // Valid secret dials through the reserved source port range (TLS fails on
+        // EOF from the plain TCP listener, proving the tunnel reached upstream).
+        let ok_auth = reqwest::header::HeaderValue::from_str(&format!(
+            "Bearer test-secret {upstream_addr} 2000"
+        ))
+        .unwrap();
+        let ok_client = crate::api::client_builder()
+            .no_proxy()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{proxy_addr}"))
+                    .unwrap()
+                    .custom_http_auth(ok_auth),
+            )
+            .build()
+            .unwrap();
+        let tls_err = ok_client
+            .get("https://www.googleapis.com/")
+            .send()
+            .unwrap_err();
+        assert!(tls_err.is_connect(), "{tls_err:?}");
+        let port = seen_port.load(Ordering::Relaxed) as u16;
+        assert!(
+            (DIRECT_PORT_START..=DIRECT_PORT_END).contains(&port),
+            "unexpected dialled source port {port}"
+        );
+
+        // Closed upstream port surfaces as a connect error for failover.
+        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let dead_auth =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer test-secret {dead} 1000"))
+                .unwrap();
+        let dead_client = crate::api::client_builder()
+            .no_proxy()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{proxy_addr}"))
+                    .unwrap()
+                    .custom_http_auth(dead_auth),
+            )
+            .build()
+            .unwrap();
+        let dead_err = dead_client
+            .get("https://www.googleapis.com/")
+            .send()
+            .unwrap_err();
+        assert!(
+            dead_err.is_connect() || dead_err.is_timeout(),
+            "{dead_err:?}"
+        );
     }
 }

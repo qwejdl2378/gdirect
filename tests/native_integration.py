@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = bytes(range(256)) * 32768
 requests = []
 snis = []
+client_ports = []
 
 class Server6(http.server.ThreadingHTTPServer):
     address_family = socket.AF_INET6
@@ -26,6 +27,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        client_ports.append(self.client_address[1])
         requests.append((self.path, self.headers.get('Range'), self.headers.get('Authorization'), self.headers.get('Host')))
         if self.path == '/redirect':
             self.send_response(302)
@@ -77,25 +79,26 @@ def main():
 #include <thread>
 extern "C" int gdirect_download(const char*,const char*,const char*,const char*,const char*,const char*,const char*,int) noexcept;
 using Callback=int(*)(int64_t,int64_t,int,int,void*);
-extern "C" int gdirect_download_ex(const char*,const char*,const char*,const char*,const char*,const char*,const char*,int,Callback,void*,bool,unsigned) noexcept;
+extern "C" int gdirect_download_ex(const char*,const char*,const char*,const char*,const char*,const char*,const char*,int,Callback,void*,bool,unsigned,bool) noexcept;
 int progress(int64_t done,int64_t total,int speed,int connections,void* data){
   ++*static_cast<int*>(data);return std::getenv("GDIRECT_TEST_CANCEL") && done>0;
 }
 int main(int n,char**v){
  if(n!=8)return 99;
  const char* ip=std::getenv("GDIRECT_TEST_IP");if(!ip)ip="127.0.0.1";
+ bool bypass=std::getenv("GDIRECT_TEST_BYPASS")!=nullptr;
  if(std::getenv("GDIRECT_TEST_REPEAT")){
   // browse runs one download after another, each on a fresh worker thread.
   for(int i=0;i<3;i++){
    std::string name=std::string(v[3])+"."+std::to_string(i);int result=99,count=0;
-   std::thread worker([&]{result=gdirect_download_ex(v[1],v[2],name.c_str(),ip,v[4],v[5],v[6],v[7][0]-'0',progress,&count,false,0);});
+   std::thread worker([&]{result=gdirect_download_ex(v[1],v[2],name.c_str(),ip,v[4],v[5],v[6],v[7][0]-'0',progress,&count,false,0,bypass);});
    worker.join();if(result)return result;
   }
   return 0;
  }
- if(!std::getenv("GDIRECT_TEST_CALLBACK"))return gdirect_download(v[1],v[2],v[3],ip,v[4],v[5],v[6],v[7][0]-'0');
+ if(!std::getenv("GDIRECT_TEST_CALLBACK") && !bypass)return gdirect_download(v[1],v[2],v[3],ip,v[4],v[5],v[6],v[7][0]-'0');
  int result=99,count=0;
- std::thread worker([&]{result=gdirect_download_ex(v[1],v[2],v[3],ip,v[4],v[5],v[6],v[7][0]-'0',progress,&count,false,0);});
+ std::thread worker([&]{result=gdirect_download_ex(v[1],v[2],v[3],ip,v[4],v[5],v[6],v[7][0]-'0',progress,&count,false,0,bypass);});
  worker.join();std::printf("callbacks=%d\\n",count);return count>0 ? result : 98;
 }
 ''')
@@ -167,6 +170,12 @@ int main(int n,char**v){
             for i in range(3):
                 check(f'repeat.bin.{i}')
             print('PASS: several downloads in one process')
+            client_ports.clear()
+            p=subprocess.run(command('direct-port.bin',path='/slow'),env=dict(os.environ,GDIRECT_TEST_BYPASS='1'),capture_output=True,text=True,timeout=30)
+            assert p.returncode==0, (p.returncode,p.stdout,p.stderr)
+            check('direct-port.bin')
+            assert client_ports and all(24000 <= port <= 27999 for port in client_ports), client_ports
+            print('PASS: bypass mode binds connections into direct source port range 24000-27999')
             try:
                 server6 = Server6(('::1',0), Handler)
             except OSError as e:

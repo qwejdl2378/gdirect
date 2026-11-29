@@ -385,14 +385,17 @@ fn probe(ip: IpAddr, forged: bool) -> Result<(i64, Option<String>)> {
     };
     // Bound to the physical interface when bypassing: a TUN proxy would
     // otherwise carry the real-SNI probe and make a blocked endpoint pass.
-    let client = crate::netif::client(crate::api::client_builder(), ip)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(5))
-        .resolve(api_url, SocketAddr::new(ip, 443))
-        .resolve(file_url, SocketAddr::new(ip, 443))
-        .build()?;
+    let client = crate::netif::client(
+        crate::api::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5)),
+        ip,
+        Duration::from_secs(3),
+    )
+    .resolve(api_url, SocketAddr::new(ip, 443))
+    .resolve(file_url, SocketAddr::new(ip, 443))
+    .build()?;
     let start = Instant::now();
     let response = client
         .get(format!("https://{api_url}/drive/v3/about?fields=user"))
