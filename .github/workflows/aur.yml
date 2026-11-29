@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   update-aur:
+    if: github.repository == 'mizorewww/gdirect'
     name: Update AUR packages
     runs-on: ubuntu-latest
     container: archlinux:base

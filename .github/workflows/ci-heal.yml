@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   triage:
+    if: github.repository == 'mizorewww/gdirect'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

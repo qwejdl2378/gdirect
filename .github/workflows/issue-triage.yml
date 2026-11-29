@@ -22,11 +22,12 @@ permissions:
 jobs:
   triage:
     if: >-
+      github.repository == 'mizorewww/gdirect' && (
       github.event_name == 'workflow_dispatch' || (
       github.event.issue.user.type != 'Bot' &&
       !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association) &&
       !contains(github.event.issue.body, '@claude') &&
-      !contains(github.event.issue.title, '@claude'))
+      !contains(github.event.issue.title, '@claude')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

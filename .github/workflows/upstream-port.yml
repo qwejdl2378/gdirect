@@ -32,10 +32,11 @@ jobs:
   # cancel the port that pushed the commit.
   gate:
     if: >-
+      github.repository == 'mizorewww/gdirect' && (
       github.event_name == 'workflow_dispatch' ||
       (startsWith(github.event.pull_request.head.ref, 'renovate/gpui-') &&
        github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login == github.repository_owner)
+       github.event.pull_request.user.login == github.repository_owner))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
