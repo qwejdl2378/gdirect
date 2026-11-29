@@ -1,11 +1,12 @@
 name: Release
 on:
   push:
+    branches: [main]
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag to publish; leave empty for a build-only check'
+        description: 'Release tag to publish (leave empty to use v<Cargo.toml version>)'
         type: string
         required: false
 
@@ -95,7 +96,6 @@ jobs:
   publish:
     name: Publish complete release
     needs: [unix, desktop]
-    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -106,13 +106,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          version=$(python3 -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version'])")
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          else
+            tag="v$version"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
       - name: Validate version, checksums and complete asset set
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           python3 - <<'PY'
           import os, pathlib, tomllib
@@ -129,7 +145,7 @@ jobs:
           sha256sum -c SHA256SUMS
       - name: Include corresponding patched aria2 source
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p source/target/vendor
           git archive HEAD | tar -x -C source
@@ -140,19 +156,24 @@ jobs:
           tar -czf "dist/gdirect-${TAG#v}-source.tar.gz" -C source .
           cd dist
           sha256sum "gdirect-${TAG#v}-source.tar.gz" >> SHA256SUMS
-      - name: Create draft, upload all assets, then publish
+      - name: Create or update release and publish assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG" --force
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "gdirect $TAG" --generate-notes
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --clobber
           gh release edit "$TAG" --draft=false --latest
       - name: Update Homebrew tap in main
+        if: github.ref_type == 'tag'
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           git fetch origin main
           git checkout -B main origin/main
